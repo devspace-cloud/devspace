@@ -36,6 +36,22 @@ func init() {
 // downloadMutex makes sure we only download a single dependency at a time
 var downloadMutex = sync.Mutex{}
 
+// fetchedSources holds the ids of git and url sources this process has already
+// cloned, pulled or downloaded. A single command loads the config more than once
+// and resolves the same source for every import, nested import and dependency that
+// references it, so without this every one of those would contact the remote again.
+// Guarded by downloadMutex.
+var fetchedSources = map[string]bool{}
+
+// ResetFetchedSources makes the next DownloadDependency call for every source
+// contact its remote again.
+func ResetFetchedSources() {
+	downloadMutex.Lock()
+	defer downloadMutex.Unlock()
+
+	fetchedSources = map[string]bool{}
+}
+
 func GetDependencyPath(workingDirectory string, source *latest.SourceConfig) (configPath string, err error) {
 	ID, err := GetDependencyID(source)
 	if err != nil {
@@ -144,8 +160,8 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 			log.Debugf("Cloned %s", gitPath)
 		}
 
-		// Git pull
-		if !source.DisablePull && source.Revision == "" {
+		// Git pull, at most once per source in this process
+		if !source.DisablePull && source.Revision == "" && !(fetchedSources[ID] && statErr == nil) {
 			err = repo.Pull(ctx)
 			if err != nil {
 				log.Warn(err)
@@ -153,6 +169,7 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 
 			log.Debugf("Pulled %s", gitPath)
 		}
+		fetchedSources[ID] = true
 
 		// Resolve local source
 	} else if source.Path != "" {
@@ -164,19 +181,7 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 			configPath := filepath.Join(localPath, constants.DefaultConfigPath)
 			_, statErr := os.Stat(configPath)
 
-			if !source.DisablePull || statErr != nil {
-				// Create the file
-				out, err := os.Create(configPath)
-				if err != nil {
-					if statErr == nil {
-						log.Warnf("Error creating file: %v", err)
-						return getDependencyConfigPath(localPath, source)
-					}
-
-					return "", err
-				}
-				defer out.Close()
-
+			if statErr != nil || (!source.DisablePull && !fetchedSources[ID]) {
 				// Get the data
 				resp, err := http.Get(source.Path)
 				if err != nil {
@@ -189,8 +194,14 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 				}
 				defer resp.Body.Close()
 
-				// Write the body to file
-				_, err = io.Copy(out, resp.Body)
+				// Download completely before touching the cached file, so a failed
+				// download never replaces a good cached copy
+				var body []byte
+				if resp.StatusCode < 200 || resp.StatusCode > 299 {
+					err = fmt.Errorf("unexpected status %s", resp.Status)
+				} else {
+					body, err = io.ReadAll(resp.Body)
+				}
 				if err != nil {
 					if statErr == nil {
 						log.Warnf("Error retrieving url %s: %v", source.Path, err)
@@ -199,6 +210,17 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 
 					return "", errors.Wrapf(err, "download %s", source.Path)
 				}
+
+				err = os.WriteFile(configPath, body, 0666)
+				if err != nil {
+					if statErr == nil {
+						log.Warnf("Error creating file: %v", err)
+						return getDependencyConfigPath(localPath, source)
+					}
+
+					return "", err
+				}
+				fetchedSources[ID] = true
 			}
 		} else {
 			if filepath.IsAbs(source.Path) {
