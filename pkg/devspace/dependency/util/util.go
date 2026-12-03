@@ -36,6 +36,22 @@ func init() {
 // downloadMutex makes sure we only download a single dependency at a time
 var downloadMutex = sync.Mutex{}
 
+// fetchedSources holds the ids of git and url sources this process has already
+// cloned, pulled or downloaded. A single command loads the config more than once
+// and resolves the same source for every import, nested import and dependency that
+// references it, so without this every one of those would contact the remote again.
+// Guarded by downloadMutex.
+var fetchedSources = map[string]bool{}
+
+// ResetFetchedSources makes the next DownloadDependency call for every source
+// contact its remote again.
+func ResetFetchedSources() {
+	downloadMutex.Lock()
+	defer downloadMutex.Unlock()
+
+	fetchedSources = map[string]bool{}
+}
+
 func GetDependencyPath(workingDirectory string, source *latest.SourceConfig) (configPath string, err error) {
 	ID, err := GetDependencyID(source)
 	if err != nil {
@@ -144,8 +160,8 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 			log.Debugf("Cloned %s", gitPath)
 		}
 
-		// Git pull
-		if !source.DisablePull && source.Revision == "" {
+		// Git pull, at most once per source in this process
+		if !source.DisablePull && source.Revision == "" && !(fetchedSources[ID] && statErr == nil) {
 			err = repo.Pull(ctx)
 			if err != nil {
 				log.Warn(err)
@@ -153,6 +169,7 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 
 			log.Debugf("Pulled %s", gitPath)
 		}
+		fetchedSources[ID] = true
 
 		// Resolve local source
 	} else if source.Path != "" {
@@ -164,7 +181,9 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 			configPath := filepath.Join(localPath, constants.DefaultConfigPath)
 			_, statErr := os.Stat(configPath)
 
-			if !source.DisablePull || statErr != nil {
+			if statErr != nil || (!source.DisablePull && !fetchedSources[ID]) {
+				fetchedSources[ID] = true
+
 				// Create the file
 				out, err := os.Create(configPath)
 				if err != nil {
