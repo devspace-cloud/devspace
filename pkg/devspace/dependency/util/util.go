@@ -182,20 +182,6 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 			_, statErr := os.Stat(configPath)
 
 			if statErr != nil || (!source.DisablePull && !fetchedSources[ID]) {
-				fetchedSources[ID] = true
-
-				// Create the file
-				out, err := os.Create(configPath)
-				if err != nil {
-					if statErr == nil {
-						log.Warnf("Error creating file: %v", err)
-						return getDependencyConfigPath(localPath, source)
-					}
-
-					return "", err
-				}
-				defer out.Close()
-
 				// Get the data
 				resp, err := http.Get(source.Path)
 				if err != nil {
@@ -208,8 +194,14 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 				}
 				defer resp.Body.Close()
 
-				// Write the body to file
-				_, err = io.Copy(out, resp.Body)
+				// Download completely before touching the cached file, so a failed
+				// download never replaces a good cached copy
+				var body []byte
+				if resp.StatusCode < 200 || resp.StatusCode > 299 {
+					err = fmt.Errorf("unexpected status %s", resp.Status)
+				} else {
+					body, err = io.ReadAll(resp.Body)
+				}
 				if err != nil {
 					if statErr == nil {
 						log.Warnf("Error retrieving url %s: %v", source.Path, err)
@@ -218,6 +210,17 @@ func DownloadDependency(ctx context.Context, workingDirectory string, source *la
 
 					return "", errors.Wrapf(err, "download %s", source.Path)
 				}
+
+				err = os.WriteFile(configPath, body, 0666)
+				if err != nil {
+					if statErr == nil {
+						log.Warnf("Error creating file: %v", err)
+						return getDependencyConfigPath(localPath, source)
+					}
+
+					return "", err
+				}
+				fetchedSources[ID] = true
 			}
 		} else {
 			if filepath.IsAbs(source.Path) {
