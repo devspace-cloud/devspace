@@ -329,6 +329,10 @@ func (d *DeployConfig) buildManifests(ctx devspacecontext.Context, manifest stri
 		return nil, errors.Errorf("get raw config")
 	}
 	copied := raw.DeepCopy()
+	// kubectl reads the current context from the kubeconfig it is given, so
+	// point it at the context this client was created with; otherwise
+	// --kube-context is ignored and the kubeconfig's own context is queried.
+	copied.CurrentContext = ctx.KubeClient().CurrentContext()
 	for key := range copied.Contexts {
 		copied.Contexts[key].Namespace = d.Namespace
 	}
