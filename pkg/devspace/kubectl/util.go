@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/transport/spdy"
 )
 
@@ -240,36 +241,56 @@ func IsMinikubeKubernetes(kubeClient Client) bool {
 		return false
 	}
 
-	if kubeClient.CurrentContext() == minikubeContext {
+	context := kubeClient.CurrentContext()
+	if context == minikubeContext {
 		return true
 	}
 
-	if strings.Contains(kubeClient.CurrentContext(), "vcluster_") && strings.HasSuffix(kubeClient.CurrentContext(), minikubeContext) {
+	if strings.Contains(context, "vcluster_") && strings.HasSuffix(context, minikubeContext) {
 		return true
 	}
 
-	if kubeClient.ClientConfig() == nil {
+	clientConfig := kubeClient.ClientConfig()
+	if clientConfig == nil {
 		return false
 	}
 
-	if rawConfig, err := kubeClient.ClientConfig().RawConfig(); err == nil {
-		clusters := rawConfig.Clusters[rawConfig.Contexts[rawConfig.CurrentContext].Cluster]
-		for _, extension := range clusters.Extensions {
-			ext, err := runtime.DefaultUnstructuredConverter.ToUnstructured(extension)
-			if err == nil {
-				if provider, ok := ext["provider"].(string); ok {
-					if provider == minikubeProvider {
-						return true
-					}
-				}
-			}
+	rawConfig, err := clientConfig.RawConfig()
+	if err != nil {
+		return false
+	}
+
+	return isMinikubeContext(context, rawConfig)
+}
+
+// isMinikubeContext reports whether the cluster behind the given context was
+// created by minikube. The context is looked up with its presence checked: the
+// context the client was created with is not necessarily the one the kubeconfig
+// selects, and the selected one is not necessarily defined.
+func isMinikubeContext(kubeContext string, rawConfig clientcmdapi.Config) bool {
+	configContext, ok := rawConfig.Contexts[kubeContext]
+	if !ok || configContext == nil {
+		return false
+	}
+
+	cluster, ok := rawConfig.Clusters[configContext.Cluster]
+	if !ok || cluster == nil {
+		return false
+	}
+
+	for _, extension := range cluster.Extensions {
+		ext, err := runtime.DefaultUnstructuredConverter.ToUnstructured(extension)
+		if err != nil {
+			continue
+		}
+		if provider, ok := ext["provider"].(string); ok && provider == minikubeProvider {
+			return true
 		}
 	}
 
 	return false
 }
 
-// GetKindContext returns the kind cluster name
 func GetKindContext(context string) string {
 	if !strings.HasPrefix(context, "kind-") {
 		return ""
